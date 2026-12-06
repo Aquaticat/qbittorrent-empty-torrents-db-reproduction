@@ -1,0 +1,209 @@
+name: reproduce
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  QBT_COMMIT: 8791497b4d60b705838c8c3dfc696a6ce0768dcf
+
+jobs:
+  stock:
+    name: stock qBittorrent (a red run means the bug reproduced)
+    runs-on: ubuntu-latest
+    container: docker.io/cachyos/cachyos:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and runtime dependencies
+        run: pacman -Syu --noconfirm --needed base-devel git cmake ninja qt6-base qt6-tools libtorrent-rasterbar boost openssl qbittorrent-nox sqlite python
+      - name: Build qbittorrent-nox at master
+        run: |
+          git init -q src
+          git -C src remote add origin https://github.com/qbittorrent/qBittorrent.git
+          git -C src fetch -q --depth 1 origin "$QBT_COMMIT"
+          git -C src checkout -q FETCH_HEAD
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUI=OFF
+          cmake --build build
+          mkdir -p bin
+          cp "$(find build -name qbittorrent-nox -type f -perm -u+x | head -n 1)" bin/qbittorrent-nox-master
+          cp /usr/bin/qbittorrent-nox bin/qbittorrent-nox-release
+          pacman -Q qbittorrent-nox qt6-base libtorrent-rasterbar sqlite
+      - name: Run the scenarios
+        shell: sh {0}
+        run: |
+          (
+          set -- "$PWD/bin/qbittorrent-nox-release" "$PWD/bin/qbittorrent-nox-master"
+          set -u
+          mkdir -p fixture runs
+          python3 - <<'PYEOF'
+          import hashlib, os
+          data = bytes((i * 7 + 3) % 251 for i in range(65536))
+          open('fixture/probe.bin', 'wb').write(data)
+          plen = 16384
+          pieces = b''.join(hashlib.sha1(data[i:i + plen]).digest() for i in range(0, len(data), plen))
+          def be(x):
+              if isinstance(x, int): return b'i%de' % x
+              if isinstance(x, bytes): return b'%d:%s' % (len(x), x)
+              if isinstance(x, str): return be(x.encode())
+              if isinstance(x, dict): return b'd' + b''.join(be(k) + be(x[k]) for k in sorted(x)) + b'e'
+          info = {'length': len(data), 'name': 'probe.bin', 'piece length': plen, 'pieces': pieces}
+          open('fixture/probe.torrent', 'wb').write(be({'info': info}))
+          print('fixture infohash', hashlib.sha1(be(info)).hexdigest())
+          PYEOF
+          mk_conf() {
+            mkdir -p "$1/.config/qBittorrent" "$1/.local/share/qBittorrent"
+            printf '[BitTorrent]\nSession\\ResumeDataStorageType=%s\n[LegalNotice]\nAccepted=true\n' "$2" > "$1/.config/qBittorrent/qBittorrent.conf"
+          }
+          run_for() {
+            home=$1; bin=$2; secs=$3; shift 3
+            HOME="$home" timeout --signal=TERM --kill-after=15 "$secs" "$bin" --confirm-legal-notice "$@" >> "$home/stdout.txt" 2>&1
+            echo $?
+          }
+          db_report() {
+            f="$1/.local/share/qBittorrent/torrents.db"
+            if [ -f "$f" ]; then
+              printf 'size=%s tables=[%s] torrents_rows=%s' "$(stat -c %s "$f")" "$(sqlite3 "$f" .tables 2>&1 | tr -s ' \n' ' ')" "$(sqlite3 "$f" 'select count(*) from torrents' 2>&1 | tr '\n' ' ')"
+            else
+              printf 'no torrents.db'
+            fi
+          }
+          fatal_line() { grep -A1 'unrecoverable' "$1/stdout.txt" | tail -n 1 | cut -c1-160; }
+          for bin in "$@"; do
+            name=$(basename "$bin")
+            echo "== $name version: $(HOME=/tmp "$bin" --version 2>&1 | head -n 1)"
+            h=$PWD/runs/$name/missing-db; mk_conf "$h" SQLite
+            rc=$(run_for "$h" "$bin" 12)
+            echo "$name | missing-db | exit=$rc | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            h=$PWD/runs/$name/empty-db; mk_conf "$h" SQLite; : > "$h/.local/share/qBittorrent/torrents.db"
+            rc=$(run_for "$h" "$bin" 12)
+            echo "$name | empty-db | exit=$rc | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            for case in import-missing-db import-empty-db; do
+              h=$PWD/runs/$name/$case; mk_conf "$h" Legacy
+              rc1=$(run_for "$h" "$bin" 12 --save-path=$PWD/fixture $PWD/fixture/probe.torrent)
+              saved=$(ls "$h/.local/share/qBittorrent/BT_backup" 2>/dev/null | tr '\n' ' ')
+              mk_conf "$h" SQLite
+              if [ "$case" = import-empty-db ]; then : > "$h/.local/share/qBittorrent/torrents.db"; fi
+              rc2=$(run_for "$h" "$bin" 12)
+              echo "$name | $case | fastresume-run exit=$rc1 BT_backup=[$saved] | sqlite-run exit=$rc2 | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            done
+          done
+          echo harness-done
+          ) | tee results.txt
+      - name: Control, qbittorrent-nox-release creates a missing torrents.db and imports BT_backup into it
+        if: success() || failure()
+        run: |
+          grep -F 'qbittorrent-nox-release | missing-db | exit=124' results.txt
+          grep -E 'qbittorrent-nox-release \| import-missing-db \|.*torrents_rows=1 ' results.txt
+      - name: Expected behaviour, qbittorrent-nox-release starts with an empty torrents.db
+        if: success() || failure()
+        run: grep -F 'qbittorrent-nox-release | empty-db | exit=124' results.txt
+      - name: Expected behaviour, qbittorrent-nox-release imports BT_backup when an empty torrents.db exists
+        if: success() || failure()
+        run: grep -E 'qbittorrent-nox-release \| import-empty-db \|.*torrents_rows=1 ' results.txt
+      - name: Control, qbittorrent-nox-master creates a missing torrents.db and imports BT_backup into it
+        if: success() || failure()
+        run: |
+          grep -F 'qbittorrent-nox-master | missing-db | exit=124' results.txt
+          grep -E 'qbittorrent-nox-master \| import-missing-db \|.*torrents_rows=1 ' results.txt
+      - name: Expected behaviour, qbittorrent-nox-master starts with an empty torrents.db
+        if: success() || failure()
+        run: grep -F 'qbittorrent-nox-master | empty-db | exit=124' results.txt
+      - name: Expected behaviour, qbittorrent-nox-master imports BT_backup when an empty torrents.db exists
+        if: success() || failure()
+        run: grep -E 'qbittorrent-nox-master \| import-empty-db \|.*torrents_rows=1 ' results.txt
+
+  patched:
+    name: qBittorrent master with the patch
+    runs-on: ubuntu-latest
+    container: docker.io/cachyos/cachyos:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and runtime dependencies
+        run: pacman -Syu --noconfirm --needed base-devel git cmake ninja qt6-base qt6-tools libtorrent-rasterbar boost openssl qbittorrent-nox sqlite python
+      - name: Build qbittorrent-nox at master with the patch
+        run: |
+          git init -q src
+          git -C src remote add origin https://github.com/qbittorrent/qBittorrent.git
+          git -C src fetch -q --depth 1 origin "$QBT_COMMIT"
+          git -C src checkout -q FETCH_HEAD
+          git -C src apply --verbose ../empty-torrents-db-is-treated-as-missing.patch
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUI=OFF
+          cmake --build build
+          mkdir -p bin
+          cp "$(find build -name qbittorrent-nox -type f -perm -u+x | head -n 1)" bin/qbittorrent-nox-master-patched
+          pacman -Q qbittorrent-nox qt6-base libtorrent-rasterbar sqlite
+      - name: Run the scenarios
+        shell: sh {0}
+        run: |
+          (
+          set -- "$PWD/bin/qbittorrent-nox-master-patched"
+          set -u
+          mkdir -p fixture runs
+          python3 - <<'PYEOF'
+          import hashlib, os
+          data = bytes((i * 7 + 3) % 251 for i in range(65536))
+          open('fixture/probe.bin', 'wb').write(data)
+          plen = 16384
+          pieces = b''.join(hashlib.sha1(data[i:i + plen]).digest() for i in range(0, len(data), plen))
+          def be(x):
+              if isinstance(x, int): return b'i%de' % x
+              if isinstance(x, bytes): return b'%d:%s' % (len(x), x)
+              if isinstance(x, str): return be(x.encode())
+              if isinstance(x, dict): return b'd' + b''.join(be(k) + be(x[k]) for k in sorted(x)) + b'e'
+          info = {'length': len(data), 'name': 'probe.bin', 'piece length': plen, 'pieces': pieces}
+          open('fixture/probe.torrent', 'wb').write(be({'info': info}))
+          print('fixture infohash', hashlib.sha1(be(info)).hexdigest())
+          PYEOF
+          mk_conf() {
+            mkdir -p "$1/.config/qBittorrent" "$1/.local/share/qBittorrent"
+            printf '[BitTorrent]\nSession\\ResumeDataStorageType=%s\n[LegalNotice]\nAccepted=true\n' "$2" > "$1/.config/qBittorrent/qBittorrent.conf"
+          }
+          run_for() {
+            home=$1; bin=$2; secs=$3; shift 3
+            HOME="$home" timeout --signal=TERM --kill-after=15 "$secs" "$bin" --confirm-legal-notice "$@" >> "$home/stdout.txt" 2>&1
+            echo $?
+          }
+          db_report() {
+            f="$1/.local/share/qBittorrent/torrents.db"
+            if [ -f "$f" ]; then
+              printf 'size=%s tables=[%s] torrents_rows=%s' "$(stat -c %s "$f")" "$(sqlite3 "$f" .tables 2>&1 | tr -s ' \n' ' ')" "$(sqlite3 "$f" 'select count(*) from torrents' 2>&1 | tr '\n' ' ')"
+            else
+              printf 'no torrents.db'
+            fi
+          }
+          fatal_line() { grep -A1 'unrecoverable' "$1/stdout.txt" | tail -n 1 | cut -c1-160; }
+          for bin in "$@"; do
+            name=$(basename "$bin")
+            echo "== $name version: $(HOME=/tmp "$bin" --version 2>&1 | head -n 1)"
+            h=$PWD/runs/$name/missing-db; mk_conf "$h" SQLite
+            rc=$(run_for "$h" "$bin" 12)
+            echo "$name | missing-db | exit=$rc | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            h=$PWD/runs/$name/empty-db; mk_conf "$h" SQLite; : > "$h/.local/share/qBittorrent/torrents.db"
+            rc=$(run_for "$h" "$bin" 12)
+            echo "$name | empty-db | exit=$rc | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            for case in import-missing-db import-empty-db; do
+              h=$PWD/runs/$name/$case; mk_conf "$h" Legacy
+              rc1=$(run_for "$h" "$bin" 12 --save-path=$PWD/fixture $PWD/fixture/probe.torrent)
+              saved=$(ls "$h/.local/share/qBittorrent/BT_backup" 2>/dev/null | tr '\n' ' ')
+              mk_conf "$h" SQLite
+              if [ "$case" = import-empty-db ]; then : > "$h/.local/share/qBittorrent/torrents.db"; fi
+              rc2=$(run_for "$h" "$bin" 12)
+              echo "$name | $case | fastresume-run exit=$rc1 BT_backup=[$saved] | sqlite-run exit=$rc2 | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            done
+          done
+          echo harness-done
+          ) | tee results.txt
+      - name: Control, qbittorrent-nox-master-patched creates a missing torrents.db and imports BT_backup into it
+        if: success() || failure()
+        run: |
+          grep -F 'qbittorrent-nox-master-patched | missing-db | exit=124' results.txt
+          grep -E 'qbittorrent-nox-master-patched \| import-missing-db \|.*torrents_rows=1 ' results.txt
+      - name: Expected behaviour, qbittorrent-nox-master-patched starts with an empty torrents.db
+        if: success() || failure()
+        run: grep -F 'qbittorrent-nox-master-patched | empty-db | exit=124' results.txt
+      - name: Expected behaviour, qbittorrent-nox-master-patched imports BT_backup when an empty torrents.db exists
+        if: success() || failure()
+        run: grep -E 'qbittorrent-nox-master-patched \| import-empty-db \|.*torrents_rows=1 ' results.txt
