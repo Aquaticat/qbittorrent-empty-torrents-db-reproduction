@@ -31,6 +31,8 @@ jobs:
           cp "$(find build -name qbittorrent-nox -type f -perm -u+x | head -n 1)" bin/qbittorrent-nox-master
           cp /usr/bin/qbittorrent-nox bin/qbittorrent-nox-release
           pacman -Q qbittorrent-nox qt6-base libtorrent-rasterbar sqlite
+      - name: Control, the packaged binary is qBittorrent 5.3.1
+        run: HOME="$RUNNER_TEMP" bin/qbittorrent-nox-release --version | tee /dev/stderr | grep -F 'qBittorrent v5.3.1'
       - name: Run the scenarios
         shell: sh {0}
         run: |
@@ -80,6 +82,12 @@ jobs:
             h=$PWD/runs/$name/empty-db; mk_conf "$h" SQLite; : > "$h/.local/share/qBittorrent/torrents.db"
             rc=$(run_for "$h" "$bin" 12)
             echo "$name | empty-db | exit=$rc | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            h=$PWD/runs/$name/wal-only-db; mk_conf "$h" SQLite; sqlite3 "$h/.local/share/qBittorrent/torrents.db" 'PRAGMA journal_mode=WAL;' > /dev/null
+            rc=$(run_for "$h" "$bin" 12)
+            echo "$name | wal-only-db | exit=$rc | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            h=$PWD/runs/$name/legacy-empty-db; mk_conf "$h" Legacy; : > "$h/.local/share/qBittorrent/torrents.db"
+            rc=$(run_for "$h" "$bin" 12)
+            echo "$name | legacy-empty-db | exit=$rc | torrents.db=$(if [ -f "$h/.local/share/qBittorrent/torrents.db" ]; then stat -c %s "$h/.local/share/qBittorrent/torrents.db"; else echo absent; fi) | fatal=[$(fatal_line "$h")]"
             for case in import-missing-db import-empty-db; do
               h=$PWD/runs/$name/$case; mk_conf "$h" Legacy
               rc1=$(run_for "$h" "$bin" 12 --save-path=$PWD/fixture $PWD/fixture/probe.torrent)
@@ -100,6 +108,12 @@ jobs:
       - name: Expected behaviour, qbittorrent-nox-release starts with an empty torrents.db
         if: success() || failure()
         run: grep -F 'qbittorrent-nox-release | empty-db | exit=124' results.txt
+      - name: Expected behaviour, qbittorrent-nox-release starts with a torrents.db that holds only the WAL setting
+        if: success() || failure()
+        run: grep -F 'qbittorrent-nox-release | wal-only-db | exit=124' results.txt
+      - name: Expected behaviour, qbittorrent-nox-release starts in Fastresume mode with an empty torrents.db
+        if: success() || failure()
+        run: grep -F 'qbittorrent-nox-release | legacy-empty-db | exit=124' results.txt
       - name: Expected behaviour, qbittorrent-nox-release imports BT_backup when an empty torrents.db exists
         if: success() || failure()
         run: grep -E 'qbittorrent-nox-release \| import-empty-db \|.*torrents_rows=1 ' results.txt
@@ -111,6 +125,12 @@ jobs:
       - name: Expected behaviour, qbittorrent-nox-master starts with an empty torrents.db
         if: success() || failure()
         run: grep -F 'qbittorrent-nox-master | empty-db | exit=124' results.txt
+      - name: Expected behaviour, qbittorrent-nox-master starts with a torrents.db that holds only the WAL setting
+        if: success() || failure()
+        run: grep -F 'qbittorrent-nox-master | wal-only-db | exit=124' results.txt
+      - name: Expected behaviour, qbittorrent-nox-master starts in Fastresume mode with an empty torrents.db
+        if: success() || failure()
+        run: grep -F 'qbittorrent-nox-master | legacy-empty-db | exit=124' results.txt
       - name: Expected behaviour, qbittorrent-nox-master imports BT_backup when an empty torrents.db exists
         if: success() || failure()
         run: grep -E 'qbittorrent-nox-master \| import-empty-db \|.*torrents_rows=1 ' results.txt
@@ -129,7 +149,7 @@ jobs:
           git -C src remote add origin https://github.com/qbittorrent/qBittorrent.git
           git -C src fetch -q --depth 1 origin "$QBT_COMMIT"
           git -C src checkout -q FETCH_HEAD
-          git -C src apply --verbose ../empty-torrents-db-is-treated-as-missing.patch
+          git -C src apply --verbose ../resume-database-is-created-when-its-schema-is-missing.patch
           cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUI=OFF
           cmake --build build
           mkdir -p bin
@@ -184,6 +204,12 @@ jobs:
             h=$PWD/runs/$name/empty-db; mk_conf "$h" SQLite; : > "$h/.local/share/qBittorrent/torrents.db"
             rc=$(run_for "$h" "$bin" 12)
             echo "$name | empty-db | exit=$rc | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            h=$PWD/runs/$name/wal-only-db; mk_conf "$h" SQLite; sqlite3 "$h/.local/share/qBittorrent/torrents.db" 'PRAGMA journal_mode=WAL;' > /dev/null
+            rc=$(run_for "$h" "$bin" 12)
+            echo "$name | wal-only-db | exit=$rc | $(db_report "$h") | fatal=[$(fatal_line "$h")]"
+            h=$PWD/runs/$name/legacy-empty-db; mk_conf "$h" Legacy; : > "$h/.local/share/qBittorrent/torrents.db"
+            rc=$(run_for "$h" "$bin" 12)
+            echo "$name | legacy-empty-db | exit=$rc | torrents.db=$(if [ -f "$h/.local/share/qBittorrent/torrents.db" ]; then stat -c %s "$h/.local/share/qBittorrent/torrents.db"; else echo absent; fi) | fatal=[$(fatal_line "$h")]"
             for case in import-missing-db import-empty-db; do
               h=$PWD/runs/$name/$case; mk_conf "$h" Legacy
               rc1=$(run_for "$h" "$bin" 12 --save-path=$PWD/fixture $PWD/fixture/probe.torrent)
@@ -204,6 +230,12 @@ jobs:
       - name: Expected behaviour, qbittorrent-nox-master-patched starts with an empty torrents.db
         if: success() || failure()
         run: grep -F 'qbittorrent-nox-master-patched | empty-db | exit=124' results.txt
+      - name: Expected behaviour, qbittorrent-nox-master-patched starts with a torrents.db that holds only the WAL setting
+        if: success() || failure()
+        run: grep -F 'qbittorrent-nox-master-patched | wal-only-db | exit=124' results.txt
+      - name: Expected behaviour, qbittorrent-nox-master-patched starts in Fastresume mode with an empty torrents.db
+        if: success() || failure()
+        run: grep -F 'qbittorrent-nox-master-patched | legacy-empty-db | exit=124' results.txt
       - name: Expected behaviour, qbittorrent-nox-master-patched imports BT_backup when an empty torrents.db exists
         if: success() || failure()
         run: grep -E 'qbittorrent-nox-master-patched \| import-empty-db \|.*torrents_rows=1 ' results.txt
